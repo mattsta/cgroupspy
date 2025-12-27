@@ -1,5 +1,5 @@
 """
-Copyright (c) 2014, CloudSigma AG
+Copyright (c) 2014-2025, CloudSigma AG
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -25,131 +25,218 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 """
 
-
-class BaseContentType(object):
-
-    def __str__(self):
-        raise NotImplementedError("Please implement this method in subclass")
-
-    def __repr__(self):
-        return "<{self.__class__.__name__}: {self}>".format(self=self)
-
-    @classmethod
-    def from_string(cls, value):
-        raise NotImplementedError("This method should return an instance of the content type")
+from dataclasses import dataclass
+from typing import ClassVar, Literal, Self
 
 
-class DeviceAccess(BaseContentType):
-    TYPE_ALL = "all"
-    TYPE_CHAR = "c"
-    TYPE_BLOCK = "b"
+@dataclass(slots=True, frozen=True)
+class DeviceAccess:
+    """
+    Immutable device access specification for cgroups devices controller.
 
-    ACCESS_UNSPEC = 0
-    ACCESS_READ = 1
-    ACCESS_WRITE = 2
-    ACCESS_MKNOD = 4
+    Represents device access permissions with type safety and efficient memory usage.
 
-    def __init__(self, dev_type=None, major=None, minor=None, access=None):
-        self.dev_type = dev_type or self.TYPE_ALL
+    Attributes:
+        dev_type: Device type ('all', 'c' for char, 'b' for block)
+        major: Device major number or '*' for wildcard
+        minor: Device minor number or '*' for wildcard
+        access: Access permissions bitmask (read=1, write=2, mknod=4)
+    """
 
-        # the default behaviour of device access cgroups if unspecified is as follows
-        if major is not None:
-            self.major = int(major)
-        else:
-            self.major = "*"
+    # Class constants for device types
+    TYPE_ALL: ClassVar[str] = "all"
+    TYPE_CHAR: ClassVar[str] = "c"
+    TYPE_BLOCK: ClassVar[str] = "b"
 
-        if minor is not None:
-            self.minor = int(minor)
-        else:
-            self.minor = "*"
+    # Access permission flags
+    ACCESS_UNSPEC: ClassVar[int] = 0
+    ACCESS_READ: ClassVar[int] = 1
+    ACCESS_WRITE: ClassVar[int] = 2
+    ACCESS_MKNOD: ClassVar[int] = 4
 
-        if isinstance(access, str):
+    # Instance fields
+    dev_type: Literal["all", "c", "b"] = "all"
+    major: int | Literal["*"] | str = "*"
+    minor: int | Literal["*"] | str = "*"
+    access: int | str = 7  # rwm by default (1 | 2 | 4), accepts "rwm" string format
+
+    def __post_init__(self) -> None:
+        """Validate and normalize access flags and device numbers."""
+        # Normalize access flags if passed as string
+        if isinstance(self.access, str):
+            # Convert string like "rwm" to bitmask
             value = 0
-            if 'r' in access:
+            if "r" in self.access:
                 value |= self.ACCESS_READ
-            if 'w' in access:
+            if "w" in self.access:
                 value |= self.ACCESS_WRITE
-            if 'm' in access:
+            if "m" in self.access:
                 value |= self.ACCESS_MKNOD
-            self.access = value
-        else:
-            self.access = access or (self.ACCESS_READ | self.ACCESS_WRITE | self.ACCESS_MKNOD)
+            # Use object.__setattr__ since we're frozen
+            object.__setattr__(self, "access", value)
 
-    def _check_access_bit(self, offset):
-        mask = 1 << offset
-        return self.access & mask
-
-    @property
-    def can_read(self):
-        return self._check_access_bit(0) == self.ACCESS_READ
-
-    @property
-    def can_write(self):
-        return self._check_access_bit(1) == self.ACCESS_WRITE
-
-    @property
-    def can_mknod(self):
-        return self._check_access_bit(2) == self.ACCESS_MKNOD
+        # Normalize major/minor to int or "*"
+        if (
+            self.major is not None
+            and self.major != "*"
+            and not isinstance(self.major, int)
+        ):
+            object.__setattr__(self, "major", int(self.major))
+        if (
+            self.minor is not None
+            and self.minor != "*"
+            and not isinstance(self.minor, int)
+        ):
+            object.__setattr__(self, "minor", int(self.minor))
 
     @property
-    def access_string(self):
-        accstr = ""
-        if self.can_read:
-            accstr += "r"
-        if self.can_write:
-            accstr += "w"
-        if self.can_mknod:
-            accstr += "m"
-        return accstr
+    def access_int(self) -> int:
+        """Get access as integer (after normalization in __post_init__)."""
+        assert isinstance(self.access, int), (
+            "access should be normalized to int in __post_init__"
+        )
+        return self.access
 
-    def __str__(self):
-        return "{self.dev_type} {self.major}:{self.minor} {self.access_string}".format(self=self)
+    @property
+    def can_read(self) -> bool:
+        """Check if read access is permitted."""
+        return bool(self.access_int & self.ACCESS_READ)
 
-    def __eq__(self, other):
-        return self.dev_type == other.dev_type and self.major == other.major \
-               and self.minor == other.minor and self.access_string == other.access_string
+    @property
+    def can_write(self) -> bool:
+        """Check if write access is permitted."""
+        return bool(self.access_int & self.ACCESS_WRITE)
+
+    @property
+    def can_mknod(self) -> bool:
+        """Check if mknod (device node creation) is permitted."""
+        return bool(self.access_int & self.ACCESS_MKNOD)
+
+    @property
+    def access_string(self) -> str:
+        """
+        Convert access bitmask to string representation.
+
+        Returns:
+            String like "rwm", "rw", "r", etc.
+        """
+        return "".join(
+            [
+                "r" if self.can_read else "",
+                "w" if self.can_write else "",
+                "m" if self.can_mknod else "",
+            ]
+        )
+
+    def __str__(self) -> str:
+        """Format as cgroup file format: 'c 1:3 rwm'"""
+        return f"{self.dev_type} {self.major}:{self.minor} {self.access_string}"
 
     @classmethod
-    def from_string(cls, value):
-        dev_type, major_minor, access_string = value.split()
-        major, minor = major_minor.split(":")
-        major = int(major) if major != "*" else None
-        minor = int(minor) if minor != "*" else None
+    def from_string(cls, value: str) -> Self:
+        """
+        Parse device access from cgroup file format.
 
-        access_mode = 0
-        for idx, char in enumerate("rwm"):
-            if char in access_string:
-                access_mode |= (1 << idx)
-        return cls(dev_type, major, minor, access_mode)
+        Args:
+            value: String like "c 1:3 rwm" or "b *:* rwm"
 
+        Returns:
+            DeviceAccess instance
 
-class DeviceThrottle(BaseContentType):
+        Raises:
+            ValueError: If format is invalid
 
-    def __init__(self, limit, major=None, minor=None, ):
-        self.limit = limit
-
-        if major is not None and major != '*':
-            self.major = int(major)
-        else:
-            self.major = '*'
-
-        if minor is not None and minor != '*':
-            self.minor = int(minor)
-        else:
-            self.minor = '*'
-
-    def __eq__(self, other):
-        return self.limit == other.limit and self.major == other.major and self.minor == other.minor
-
-    def __str__(self):
-        return "{self.major}:{self.minor} {self.limit}".format(self=self)
-
-    @classmethod
-    def from_string(cls, value):
+        Examples:
+            >>> DeviceAccess.from_string("c 1:3 rwm")
+            DeviceAccess(dev_type='c', major=1, minor=3, access=7)
+        """
         try:
-            major_minor, limit = value.split()
-            major, minor = major_minor.split(":")
-            return cls(int(limit), major, minor)
-        except Exception:
-            raise RuntimeError("Value {} cannot be converted to a string that matches the pattern: "
-                               "[device major]:[device minor] [throttle limit in bytes]".format(value))
+            dev_type, major_minor, access_string = value.split()
+            major_str, minor_str = major_minor.split(":")
+
+            major: int | Literal["*"] = int(major_str) if major_str != "*" else "*"
+            minor: int | Literal["*"] = int(minor_str) if minor_str != "*" else "*"
+
+            # Convert access string to bitmask
+            access_mode = 0
+            for idx, char in enumerate("rwm"):
+                if char in access_string:
+                    access_mode |= 1 << idx
+
+            return cls(dev_type, major, minor, access_mode)  # type: ignore[arg-type]
+        except (ValueError, AttributeError) as e:
+            raise ValueError(
+                f"Invalid device access format: {value!r}. "
+                f"Expected format: '[type] [major]:[minor] [access]'"
+            ) from e
+
+
+@dataclass(slots=True, frozen=True)
+class DeviceThrottle:
+    """
+    Immutable device throttle specification for cgroups blkio controller.
+
+    Represents I/O throttling limits with efficient memory usage.
+
+    Attributes:
+        limit: Throttle limit in bytes per second
+        major: Device major number or '*' for wildcard
+        minor: Device minor number or '*' for wildcard
+    """
+
+    limit: int
+    major: int | Literal["*"] = "*"
+    minor: int | Literal["*"] = "*"
+
+    def __post_init__(self) -> None:
+        """Normalize major/minor to int or '*'."""
+        if (
+            self.major is not None
+            and self.major != "*"
+            and not isinstance(self.major, int)
+        ):
+            object.__setattr__(self, "major", int(self.major))
+        if (
+            self.minor is not None
+            and self.minor != "*"
+            and not isinstance(self.minor, int)
+        ):
+            object.__setattr__(self, "minor", int(self.minor))
+        if not isinstance(self.limit, int):
+            object.__setattr__(self, "limit", int(self.limit))
+
+    def __str__(self) -> str:
+        """Format as cgroup file format: '8:0 1048576'"""
+        return f"{self.major}:{self.minor} {self.limit}"
+
+    @classmethod
+    def from_string(cls, value: str) -> Self:
+        """
+        Parse device throttle from cgroup file format.
+
+        Args:
+            value: String like "8:0 1048576" (major:minor limit)
+
+        Returns:
+            DeviceThrottle instance
+
+        Raises:
+            ValueError: If format is invalid
+
+        Examples:
+            >>> DeviceThrottle.from_string("8:0 1048576")
+            DeviceThrottle(limit=1048576, major=8, minor=0)
+        """
+        try:
+            major_minor, limit_str = value.split()
+            major_str, minor_str = major_minor.split(":")
+
+            major: int | Literal["*"] = int(major_str) if major_str != "*" else "*"
+            minor: int | Literal["*"] = int(minor_str) if minor_str != "*" else "*"
+
+            return cls(int(limit_str), major, minor)
+        except (ValueError, AttributeError) as e:
+            raise ValueError(
+                f"Invalid device throttle format: {value!r}. "
+                f"Expected format: '[major]:[minor] [limit]'"
+            ) from e

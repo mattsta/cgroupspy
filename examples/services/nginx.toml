@@ -1,0 +1,54 @@
+# Nginx Web Server Container Spec
+# High priority web serving with resource limits
+
+[container]
+name = "nginx"
+description = "Production nginx web server with resource limits"
+command = ["nginx", "-g", "daemon off;"]
+working_dir = "/"
+user = 101  # nginx user
+group = 101
+
+[resources]
+cpu_shares = 4096        # High priority (4x normal)
+cpu_quota_percent = 200  # Max 2 CPU cores
+memory_limit_mb = 1024   # 1GB RAM
+memory_swap_mb = 512     # 512MB swap
+disk_read_mb_s = 200     # 200 MB/s read
+disk_write_mb_s = 100    # 100 MB/s write
+io_weight = 1000         # High I/O priority
+pids_max = 200           # Max 200 processes/threads
+
+[isolation]
+chroot_dir = "/var/containers/nginx/rootfs"
+hostname = "nginx-container"
+mount_proc = true
+mount_sys = false
+
+[devices]
+deny_all = true
+allow = [
+    "c:1:3:rwm",   # /dev/null
+    "c:1:5:rwm",   # /dev/zero
+    "c:1:8:rm",    # /dev/random
+    "c:1:9:rm",    # /dev/urandom
+]
+
+[environment]
+NGINX_PORT = "80"
+NGINX_WORKERS = "4"
+
+[supervision]
+restart_policy = "always"
+restart_delay_seconds = 5
+max_restarts = 10
+restart_window_seconds = 60
+
+[health]
+command = ["nginx", "-t"]
+interval_seconds = 30
+timeout_seconds = 5
+retries = 3
+
+[depends]
+# on = ["database"]  # Uncomment if nginx depends on database

@@ -1,5 +1,5 @@
 """
-Copyright (c) 2014, CloudSigma AG
+Copyright (c) 2014-2025, CloudSigma AG
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -24,278 +24,299 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 """
-try:
-    from collections.abc import Iterable
-except ImportError:
-    from collections import Iterable
-from cgroupspy.contenttypes import BaseContentType
+
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any, Protocol, Self, TypeVar
+
+from cgroupspy.contenttypes import DeviceAccess, DeviceThrottle
+
+T = TypeVar("T")
 
 
-class BaseFileInterface(object):
+class FileOwner(Protocol):
+    """Protocol for objects that own cgroup files (e.g., Controller)."""
 
+    def get_property(self, filename: str | Path) -> str:
+        """Read a cgroup property file."""
+        ...
+
+    def set_property(self, filename: str | Path, value: str) -> int:
+        """Write a cgroup property file."""
+        ...
+
+
+class BaseFileInterface[T]:
     """
-    Basic cgroups file interface, implemented as a python descriptor. Provides means to get and set cgroup properties.
-    """
-    readonly = False
-    writeonly = False
+    Base descriptor for cgroup file interfaces.
 
-    def __init__(self, filename, readonly=None, writeonly=None):
+    Implements the descriptor protocol for reading/writing cgroup files
+    with automatic type conversion.
+
+    Type parameter T indicates the Python type this descriptor returns/accepts.
+    """
+
+    def __init__(
+        self, filename: str | Path, readonly: bool = False, writeonly: bool = False
+    ) -> None:
         if readonly and writeonly:
-            raise RuntimeError("This interface cannot be both readonly and writeonly")
+            raise ValueError("Interface cannot be both readonly and writeonly")
 
-        try:
-            self.filename = filename.encode()
-        except AttributeError:
-            self.filename = filename
-        self.readonly = readonly or self.readonly
-        self.writeonly = writeonly or self.writeonly
+        self.filename = str(filename)
+        self._readonly = readonly
+        self._writeonly = writeonly
 
-    def __get__(self, instance, owner):
+    @property
+    def readonly(self) -> bool:
+        """Check if this interface is readonly."""
+        return self._readonly
+
+    @property
+    def writeonly(self) -> bool:
+        """Check if this interface is writeonly."""
+        return self._writeonly
+
+    def __get__(self, instance: FileOwner | None, owner: type[object]) -> T | Self:
+        if instance is None:
+            return self
         if self.writeonly:
-            raise RuntimeError("This interface is writeonly")
+            raise AttributeError(f"Interface {self.filename} is writeonly")
 
         value = instance.get_property(self.filename)
         return self.sanitize_get(value)
 
-    def __set__(self, instance, value):
+    def __set__(self, instance: FileOwner, value: T) -> None:
         if self.readonly:
-            raise RuntimeError("This interface is readonly")
+            raise AttributeError(f"Interface {self.filename} is readonly")
 
-        value = self.sanitize_set(value)
-        if value is not None:
-            return instance.set_property(self.filename, value)
+        sanitized = self.sanitize_set(value)
+        if sanitized is not None:
+            instance.set_property(self.filename, sanitized)
 
-    def sanitize_get(self, value):
-        return value
+    def sanitize_get(self, value: str) -> T:
+        """Override in subclasses to parse cgroup file content."""
+        return value  # type: ignore[return-value]
 
-    def sanitize_set(self, value):
-        return value
+    def sanitize_set(self, value: T) -> str | None:
+        """Override in subclasses to format Python value for cgroup file."""
+        return str(value)
 
 
-class FlagFile(BaseFileInterface):
+class FlagFile(BaseFileInterface[bool]):
+    """Descriptor for boolean flags (converts True/False to 1/0)."""
 
-    """
-    Converts True/False to 1/0 and vise versa.
-    """
-
-    def sanitize_get(self, value):
+    def sanitize_get(self, value: str) -> bool:
         return bool(int(value))
 
-    def sanitize_set(self, value):
-        return int(bool(value))
+    def sanitize_set(self, value: bool) -> str:
+        return str(int(bool(value)))
 
 
-class BitFieldFile(BaseFileInterface):
-
+class BitFieldFile(BaseFileInterface[list[bool]]):
     """
+    Descriptor for bit field values.
+
     Example: '2' becomes [False, True, False, False, False, False, False, False]
     """
 
-    def sanitize_get(self, value):
+    def sanitize_get(self, value: str) -> list[bool]:
         v = int(value)
         # Calculate the length of the value in bits by converting to hex
         length = (len(hex(v)) - 2) * 4
         # Increase length to the next multiple of 8
-        length += (7 - (length - 1) % 8)
+        length += 7 - (length - 1) % 8
         return [bool((v >> i) & 1) for i in range(length)]
 
-    def sanitize_set(self, value):
-        try:
-            value = value.encode()
-        except AttributeError:
-            pass
-        if isinstance(value, bytes) or not isinstance(value, Iterable):
-            return int(value)
-        return sum((int(bool(value[i])) << i) for i in range(len(value)))
+    def sanitize_set(self, value: Iterable[bool] | str | int) -> str:
+        if isinstance(value, (str, int)):
+            return str(int(value))
+        # Convert iterable of bools to integer
+        return str(sum((int(bool(bit)) << i) for i, bit in enumerate(value)))
 
 
-class IntegerFile(BaseFileInterface):
+class IntegerFile(BaseFileInterface[int | None]):
+    """Descriptor for single integer values (-1 represents None)."""
 
-    """
-    Get/set single integer values.
-    """
-
-    def sanitize_get(self, value):
+    def sanitize_get(self, value: str) -> int | None:
         val = int(value)
-        if val == -1:
-            val = None
-        return val
+        return None if val == -1 else val
 
-    def sanitize_set(self, value):
-        if value is None:
-            value = -1
-        return int(value)
+    def sanitize_set(self, value: int | None) -> str:
+        return str(-1 if value is None else int(value))
 
 
-class DictFile(BaseFileInterface):
-    def sanitize_get(self, value):
-        res = {}
-        for el in value.split("\n"):
-            key, val = el.split()
+class DictFile(BaseFileInterface[dict[str, int]]):
+    """Descriptor for dictionary files (key-value pairs)."""
+
+    def sanitize_get(self, value: str) -> dict[str, int]:
+        res: dict[str, int] = {}
+        for line in value.strip().split("\n"):
+            if not line.strip():
+                continue
+            key, val = line.split()
             res[key] = int(val)
         return res
 
-    def sanitize_set(self, value):
+    def sanitize_set(self, value: dict[str, int]) -> str:
         if not isinstance(value, dict):
-            raise ValueError("Value {} must be a dict".format(value))
+            raise ValueError(f"Value {value!r} must be a dict")
 
         keys = sorted(value.keys())
-        return "\n".join("{} {}".format(k, value[k]) for k in keys)
+        return "\n".join(f"{k} {value[k]}" for k in keys)
 
 
-class ListFile(BaseFileInterface):
-    readonly = True
+class ListFile(BaseFileInterface[list[str]]):
+    """Descriptor for space-separated list files (readonly)."""
 
-    def sanitize_get(self, value):
+    def __init__(self, filename: str | Path) -> None:
+        super().__init__(filename, readonly=True)
+
+    def sanitize_get(self, value: str) -> list[str]:
         return value.split()
 
 
-class IntegerListFile(ListFile):
+class IntegerListFile(BaseFileInterface[list[int]]):
+    """Descriptor for space-separated integer lists."""
 
-    """
-    ex: 253237230463342 317756630269369 247294096796305 289833051422078
-    """
+    def sanitize_get(self, value: str) -> list[int]:
+        return [int(v) for v in value.split() if v.strip()]
 
-    def sanitize_get(self, value):
-        value_list = super(IntegerListFile, self).sanitize_get(value)
-        return list(map(int, value_list))
-
-    def sanitize_set(self, value):
+    def sanitize_set(self, value: Sequence[int] | None) -> str:
         if value is None:
-            value = '-1'
+            return "-1"
+        return " ".join(str(v) for v in value)
 
-        return " ".join([str(v) for v in value])
 
-
-class CommaDashSetFile(BaseFileInterface):
-
+class CommaDashSetFile(BaseFileInterface[set[int]]):
     """
-    Builds a set from files containing the following data format 'cpuset.cpus: 1-3,6,11-15',
-    returning {1,2,3,5,11,12,13,14,15}
+    Descriptor for comma-dash CPU/memory sets.
+
+    Examples:
+        '0-3,5,7-9' -> {0, 1, 2, 3, 5, 7, 8, 9}
+        {0, 1, 2, 3} -> '0-3'
     """
 
-    def sanitize_get(self, value):
-        elems = []
-        for el_group in value.strip().split(','):
-            if "-" in el_group:
-                start, end = el_group.split("-")
-                for el in range(int(start), int(end) + 1):
-                    elems.append(el)
+    def sanitize_get(self, value: str) -> set[int]:
+        """Parse '0-3,5,7-9' -> {0,1,2,3,5,7,8,9}"""
+        elems: list[int] = []
+        for group in value.strip().split(","):
+            if not group.strip():
+                continue
+            if "-" in group:
+                start, end = group.split("-", 1)
+                elems.extend(range(int(start), int(end) + 1))
             else:
-                if el_group != '':
-                    elems.append(int(el_group))
+                elems.append(int(group))
         return set(elems)
 
-    def sanitize_set(self, value):
-        if len(value) == 0:
-            return ' '
-
-        try:
-            value = value.decode()
-        except AttributeError:
-            pass
+    def sanitize_set(self, value: set[int] | Sequence[int] | str) -> str:
+        """Convert set/list to comma-dash format with range compression."""
+        if not value:
+            return " "  # Empty set writes single space
 
         if isinstance(value, str):
-            value = value.strip()
-            if not value:
-                return ' '
-            value = value.split(',')
+            # Already formatted or pass-through
+            return value.strip() or " "
 
-        if isinstance(value, Iterable):
-            value = set(value)
-        else:
-            raise ValueError("Value {} must be a sequence of int".format(value))
+        # Convert to sorted list
+        sorted_vals = sorted(set(value))
 
-        for k in value:
-            if not isinstance(k, int):
-                raise ValueError("Value {} must be a sequence of int".format(value))
+        # Compress consecutive ranges
+        ranges: list[str] = []
+        i = 0
+        while i < len(sorted_vals):
+            start = sorted_vals[i]
+            end = start
 
-        value = sorted(list(value))
-        index = [i for i in range(len(value))]
-        for i in range(len(value)):
-            if index[i] != i:
-                continue
+            # Find end of consecutive sequence
+            while i + 1 < len(sorted_vals) and sorted_vals[i + 1] == end + 1:
+                i += 1
+                end = sorted_vals[i]
 
-            j = i
-
-            while j < len(value) - 1:
-                if value[j] + 1 == value[j + 1]:
-                    index[j + 1] = i
-                    j += 1
-                else:
-                    break
-
-        parts = []
-        for i in range(len(value)):
-            if i > 0 and index[i - 1] == index[i]:
-                continue
-
-            j = i
-
-            while j + 1 < len(value) and index[j + 1] == index[j]:
-                j += 1
-
-            if i == j:
-                parts.append(str(value[i]))
+            # Format as single value or range
+            if start == end:
+                ranges.append(str(start))
             else:
-                parts.append('{}-{}'.format(value[i], value[j]))
+                ranges.append(f"{start}-{end}")
 
-        return ','.join(parts)
+            i += 1
+
+        return ",".join(ranges)
 
 
-class MultiLineIntegerFile(BaseFileInterface):
+class MultiLineIntegerFile(BaseFileInterface[list[int]]):
+    """Descriptor for newline-separated integer lists."""
 
-    def sanitize_get(self, value):
-        int_list = [int(val) for val in value.strip().split("\n") if val]
-        return int_list
+    def sanitize_get(self, value: str) -> list[int]:
+        return [int(val) for val in value.strip().split("\n") if val.strip()]
 
-    def sanitize_set(self, value):
+    def sanitize_set(self, value: Sequence[int] | None) -> str:
         if value is None:
-            return '-1'
+            return "-1"
+        return "\n".join(str(x) for x in value)
 
-        return '\n'.join(str(x) for x in value)
 
-
-class SplitValueFile(BaseFileInterface):
+class SplitValueFile(BaseFileInterface[str | int]):
     """
-    Example: Getting int(10) for file with value 'Total 10'. Readonly.
-    """
-    readonly = True
+    Descriptor for files with positional values.
 
-    def __init__(self, filename, position, restype=None, splitchar=" ", prefix="Total"):
-        super(SplitValueFile, self).__init__(filename)
+    Example: Getting int(10) for file with value 'Total 10'.
+    """
+
+    def __init__(
+        self,
+        filename: str | Path,
+        position: int,
+        restype: type[int] | type[str] | None = None,
+        splitchar: str = " ",
+        prefix: str = "Total",
+    ) -> None:
+        super().__init__(filename, readonly=True)
         self.position = position
         self.restype = restype
         self.splitchar = splitchar
         self.prefix = prefix
 
-    def sanitize_get(self, value):
-        res = value.strip().split(self.splitchar)[self.position]
+    def sanitize_get(self, value: str) -> str | int:
+        parts = value.strip().split(self.splitchar)
+        if self.position >= len(parts):
+            raise ValueError(
+                f"Position {self.position} out of range for value {value!r}"
+            )
+        res = parts[self.position]
         if self.restype and not isinstance(res, self.restype):
             return self.restype(res)
         return res
 
-    def sanitize_set(self, value):
-        return '{}{}{}'.format(self.prefix, self.splitchar, value)
+    def sanitize_set(self, value: str | int) -> str:
+        return f"{self.prefix}{self.splitchar}{value}"
 
 
-class TypedFile(BaseFileInterface):
+class TypedFile(BaseFileInterface[T]):
+    """
+    Descriptor for files with custom content types.
 
-    def __init__(self, filename, contenttype, readonly=None, writeonly=None, many=False):
-        if not issubclass(contenttype, BaseContentType):
-            raise RuntimeError("Contenttype should be a class inheriting "
-                               "from BaseContentType, not {}".format(contenttype))
+    Supports parsing and formatting using BaseContentType subclasses.
+    """
 
+    def __init__(
+        self,
+        filename: str | Path,
+        contenttype: type[DeviceAccess] | type[DeviceThrottle] = DeviceAccess,
+        readonly: bool = False,
+        writeonly: bool = False,
+        many: bool = False,
+    ) -> None:
         self.contenttype = contenttype
         self.many = many
-        super(TypedFile, self).__init__(filename, readonly=readonly, writeonly=writeonly)
+        super().__init__(filename, readonly=readonly, writeonly=writeonly)
 
-    def sanitize_set(self, value):
+    def sanitize_set(self, value: Any) -> str:
         if isinstance(value, self.contenttype):
             return str(value)
 
         if self.many:
-            items = []
+            items: list[str] = []
             for entry in value:
                 if isinstance(entry, str):
                     entry = entry.strip()
@@ -306,11 +327,13 @@ class TypedFile(BaseFileInterface):
                     items.append(str(entry))
             return "\n".join(items)
         else:
-            return str(self.contenttype.from_string(value))
+            if isinstance(value, str):
+                return str(self.contenttype.from_string(value))
+            return str(value)
 
-    def sanitize_get(self, value):
+    def sanitize_get(self, value: str) -> Any:
         if self.many:
-            result = []
+            result: list[Any] = []
             for line in value.splitlines():
                 line = line.strip()
                 if not line:
@@ -321,22 +344,28 @@ class TypedFile(BaseFileInterface):
         return self.contenttype.from_string(value)
 
 
-class DictOrFlagFile(BaseFileInterface):
-    def __init__(self, filename, readonly=None, writeonly=None):
-        super(DictOrFlagFile, self).__init__(filename, readonly=readonly, writeonly=writeonly)
-        self.interfaces = {
-            'dict': DictFile(filename),
-            'flag': FlagFile(filename),
-        }
+class DictOrFlagFile(BaseFileInterface[dict[str, int] | bool]):
+    """
+    Descriptor that tries dict parsing first, falls back to flag.
 
-    def sanitize_get(self, value):
-        try:
-            return self.interfaces['dict'].sanitize_get(value)
-        except Exception:
-            return self.interfaces['flag'].sanitize_get(value)
+    Used for cgroup files that can contain either format.
+    """
 
-    def sanitize_set(self, value):
+    def __init__(
+        self, filename: str | Path, readonly: bool = False, writeonly: bool = False
+    ) -> None:
+        super().__init__(filename, readonly=readonly, writeonly=writeonly)
+        self._dict_interface = DictFile(filename)
+        self._flag_interface = FlagFile(filename)
+
+    def sanitize_get(self, value: str) -> dict[str, int] | bool:
         try:
-            return self.interfaces['dict'].sanitize_set(value)
-        except Exception:
-            return self.interfaces['flag'].sanitize_set(value)
+            return self._dict_interface.sanitize_get(value)
+        except (ValueError, AttributeError):
+            return self._flag_interface.sanitize_get(value)
+
+    def sanitize_set(self, value: dict[str, int] | bool) -> str:
+        if isinstance(value, dict):
+            return self._dict_interface.sanitize_set(value)
+        else:
+            return self._flag_interface.sanitize_set(value)

@@ -1,27 +1,89 @@
 """
-Copyright (c) 2014, CloudSigma AG
-All rights reserved.
+cgroupspy - Python library for managing Linux cgroups v1 and v2.
 
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in the
-      documentation and/or other materials provided with the distribution.
-    * Neither the name of the CloudSigma AG nor the
-      names of its contributors may be used to endorse or promote products
-      derived from this software without specific prior written permission.
+Copyright (c) 2014-2025, CloudSigma AG
+Licensed under BSD-3-Clause
 
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL CloudSigma AG BE LIABLE FOR ANY
-DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
-(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
-ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+This library provides a pythonic way to manage and represent cgroups.
+It provides interfaces that convert python objects to cgroups compatible
+strings and vice versa.
+
+Supports both cgroups v1 (multi-hierarchy) and v2 (unified hierarchy).
 """
-__version__ = "0.2.3"
+
+from cgroupspy.contenttypes import DeviceAccess, DeviceThrottle
+from cgroupspy.controllers import (
+    BlkIOController,
+    Controller,
+    CpuAcctController,
+    CpuController,
+    CpuSetController,
+    DevicesController,
+    FreezerController,
+    MemoryController,
+    NetClsController,
+    NetPrioController,
+    PidsController,
+)
+from cgroupspy.nodes import Node, NodeControlGroup, NodeVM
+from cgroupspy.supervisor import (
+    ContainerSpec,
+    Event,
+    EventBus,
+    EventType,
+    ProcessState,
+    RestartPolicy,
+    SupervisedProcess,
+    SupervisionTree,
+    SystemManager,
+)
+from cgroupspy.trees import BaseTree, GroupedTree, Tree, VMTree
+from cgroupspy.utils import (
+    get_available_controllers,
+    get_current_process_cgroups,
+    get_process_cgroups,
+)
+
+__version__ = "0.3.0"
+__all__ = [
+    # Public API - Tree classes
+    "Tree",
+    "GroupedTree",
+    "VMTree",
+    "BaseTree",
+    # Node classes
+    "Node",
+    "NodeControlGroup",
+    "NodeVM",
+    # Controllers
+    "Controller",
+    "CpuController",
+    "CpuAcctController",
+    "CpuSetController",
+    "MemoryController",
+    "DevicesController",
+    "BlkIOController",
+    "NetClsController",
+    "NetPrioController",
+    "PidsController",
+    "FreezerController",
+    # Content types
+    "DeviceAccess",
+    "DeviceThrottle",
+    # Supervisor classes
+    "ContainerSpec",
+    "Event",
+    "EventBus",
+    "EventType",
+    "ProcessState",
+    "RestartPolicy",
+    "SupervisedProcess",
+    "SupervisionTree",
+    "SystemManager",
+    # Utility functions
+    "get_available_controllers",
+    "get_process_cgroups",
+    "get_current_process_cgroups",
+    # Version
+    "__version__",
+]

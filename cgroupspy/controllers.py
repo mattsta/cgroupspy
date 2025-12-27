@@ -1,5 +1,5 @@
 """
-Copyright (c) 2014, CloudSigma AG
+Copyright (c) 2014-2025, CloudSigma AG
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -16,7 +16,7 @@ modification, are permitted provided that the following conditions are met:
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
 ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
 WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL CloudSigma AG BE LIABLE FOR ANY
+DISCLAIMED. IN NO EVENT SHALL CLOUDSIGMA AG BE LIABLE FOR ANY
 DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
 (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
 LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
@@ -24,46 +24,116 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 """
-import os
+
+from __future__ import annotations
+
 import errno
+from pathlib import Path
+from typing import Any, Protocol
+
 from cgroupspy.contenttypes import DeviceAccess, DeviceThrottle
+from cgroupspy.interfaces import (
+    BaseFileInterface,
+    BitFieldFile,
+    CommaDashSetFile,
+    DictFile,
+    DictOrFlagFile,
+    FlagFile,
+    IntegerFile,
+    IntegerListFile,
+    MultiLineIntegerFile,
+    SplitValueFile,
+    TypedFile,
+)
 
-from .interfaces import BaseFileInterface, FlagFile, BitFieldFile, IntegerFile, SplitValueFile, DictOrFlagFile
-from .interfaces import MultiLineIntegerFile, CommaDashSetFile, DictFile, IntegerListFile, TypedFile
+
+class NodeProtocol(Protocol):
+    """Protocol defining what controllers need from a node."""
+
+    @property
+    def full_path(self) -> Path: ...
+
+    @property
+    def cgroup_version(self) -> int: ...
 
 
-class Controller(object):
-
+class Controller:
     """
-    Base controller. Provides access to general files, existing in all cgroups and means to get/set properties
+    Base controller for cgroups v1/v2.
+
+    Provides access to general files existing in all cgroups and means to
+    get/set properties with automatic version detection.
     """
 
+    # Common v1 interface files
     tasks = MultiLineIntegerFile("tasks")
     procs = MultiLineIntegerFile("cgroup.procs")
     notify_on_release = FlagFile("notify_on_release")
     clone_children = FlagFile("cgroup.clone_children")
 
-    def __init__(self, node):
+    def __init__(self, node: NodeProtocol) -> None:
         self.node = node
+        self._file_handles: dict[str, Path] = {}  # Cache file paths
+        self._cached_version: int | None = None
 
-    def filepath(self, filename):
-        """The full path to a file"""
+    @property
+    def version(self) -> int:
+        """Cgroup version (1 or 2) for this controller (cached)."""
+        if self._cached_version is None:
+            self._cached_version = self.node.cgroup_version
+        return self._cached_version
 
-        return os.path.join(self.node.full_path, filename)
+    def filepath(self, filename: str | Path) -> Path:
+        """
+        Get full path to a controller file (cached with security validation).
 
-    def list_interfaces(self):
-        result = {}
+        Args:
+            filename: Relative filename within the cgroup
+
+        Returns:
+            Absolute Path to the file
+
+        Raises:
+            ValueError: If filename contains path traversal attempts
+        """
+        key = str(filename)
+
+        # Security check: Prevent path traversal attacks
+        if ".." in key or key.startswith("/"):
+            raise ValueError(
+                f"Invalid filename {filename!r}: path traversal not allowed"
+            )
+
+        if key not in self._file_handles:
+            full_path = self.node.full_path / filename
+
+            # Additional security: Ensure result is under node.full_path
+            try:
+                full_path.resolve().relative_to(self.node.full_path.resolve())
+            except ValueError:
+                raise ValueError(
+                    f"Filename {filename!r} would escape cgroup directory"
+                ) from None
+
+            self._file_handles[key] = full_path
+
+        return self._file_handles[key]
+
+    def list_interfaces(self) -> dict[str, BaseFileInterface]:
+        """Get all available interface descriptors."""
+        result: dict[str, BaseFileInterface] = {}
 
         for data in [self.__class__.__dict__, Controller.__dict__]:
             for k, interface in data.items():
-                if not issubclass(interface.__class__, BaseFileInterface):
-                    continue
-
-                result[k] = interface
+                if isinstance(interface.__class__, type) and issubclass(
+                    interface.__class__, BaseFileInterface
+                ):
+                    result[k] = interface
 
         return result
 
-    def get_interface(self, key):
+    def get_interface(self, key: str) -> BaseFileInterface | None:
+        """Get a specific interface descriptor by name."""
         if key in self.__class__.__dict__:
             interface = self.__class__.__dict__[key]
         elif key in Controller.__dict__:
@@ -71,18 +141,32 @@ class Controller(object):
         else:
             return None
 
-        if not issubclass(interface.__class__, BaseFileInterface):
-            return None
+        if isinstance(interface.__class__, type) and issubclass(
+            interface.__class__, BaseFileInterface
+        ):
+            return interface
 
-        return interface
+        return None
 
-    def get_property(self, filename):
-        """Opens the file and reads the value"""
+    def get_property(self, filename: str | Path) -> str:
+        """Read a cgroup property file."""
+        try:
+            return self.filepath(filename).read_text().strip()
+        except FileNotFoundError:
+            # File doesn't exist - return "-1" which IntegerFile converts to None
+            return "-1"
+        except PermissionError:
+            # Permission denied - return "-1" which IntegerFile converts to None
+            return "-1"
 
-        with open(self.filepath(filename)) as f:
-            return f.read().strip()
+    def set_property(self, filename: str | Path, value: str) -> int:
+        """Write a cgroup property file."""
+        path = self.filepath(filename)
+        path.write_text(str(value))
+        return len(str(value))
 
-    def get_content(self, key):
+    def get_content(self, key: str) -> Any:
+        """Get parsed content for an interface property."""
         interface = self.get_interface(key)
 
         if interface is None or interface.writeonly:
@@ -90,79 +174,135 @@ class Controller(object):
 
         try:
             content = self.get_property(interface.filename)
-        except IOError as e:
-            if e.errno == errno.ENOENT:
-                # does not exist
-                return None
-            elif e.errno == errno.EACCES:
-                # cannot be read
-                return None
-            elif e.errno == errno.EINVAL:
-                # invalid argument
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.EACCES, errno.EINVAL):
                 return None
             raise
 
         if not content.strip():
-            return ''
+            return ""
 
         return interface.sanitize_get(content)
 
-    def set_property(self, filename, value):
-        """Opens the file and writes the value"""
-
-        with open(self.filepath(filename), "w") as f:
-            return f.write(str(value))
-
 
 class CpuController(Controller):
-
     """
-    Cpu cGroup controller. Provides access to
+    CPU controller supporting both cgroups v1 and v2.
 
-    cpu.cfs_period_us
-    cpu.cfs_quota_us
-    cpu.rt_period_us
-    cpu.rt_runtime_us
-    cpu.shares
-    cpu.stat
+    v1 uses cpu.shares and cpu.cfs_quota_us/cpu.cfs_period_us
+    v2 uses cpu.weight and cpu.max
+
+    Value Constraints (for validation):
+    - v1 shares: 2 to 262144 (default 1024)
+    - v2 weight: 1 to 10000 (default 100)
+    - quota_us: -1 (unlimited) or >= 1000
+    - period_us: >= 1000 (typically 100000)
     """
+
+    # Validation bounds
+    MIN_SHARES_V1: int = 2
+    MAX_SHARES_V1: int = 262144
+    DEFAULT_SHARES_V1: int = 1024
+
+    MIN_WEIGHT_V2: int = 1
+    MAX_WEIGHT_V2: int = 10000
+    DEFAULT_WEIGHT_V2: int = 100
+
+    # v1 interface files
     cfs_period_us = IntegerFile("cpu.cfs_period_us")
     cfs_quota_us = IntegerFile("cpu.cfs_quota_us")
     rt_period_us = IntegerFile("cpu.rt_period_us")
     rt_runtime_us = IntegerFile("cpu.rt_runtime_us")
-    shares = IntegerFile("cpu.shares")
+    shares = IntegerFile("cpu.shares")  # v1 only
     stat = DictFile("cpu.stat", readonly=True)
+
+    # v2 interface files
+    weight = IntegerFile("cpu.weight")  # v2 only (replaces shares)
+    weight_nice = IntegerFile("cpu.weight.nice")  # v2 only
+    max: BaseFileInterface[str] = BaseFileInterface(
+        "cpu.max"
+    )  # v2 only (replaces quota/period)
+    pressure = DictFile("cpu.pressure", readonly=True)  # v2 only
+
+    @property
+    def effective_shares(self) -> int:
+        """
+        Get CPU shares (v1) or weight (v2), normalized to v1 scale.
+
+        In v2, weight ranges from 1-10000 (default 100).
+        In v1, shares range from 2-262144 (default 1024).
+        Conversion: shares = (weight * 1024) / 100
+
+        Returns:
+            CPU shares value (v1 scale)
+        """
+        if self.version == 2:
+            weight_val = self.weight
+            if weight_val is None:
+                return int((self.DEFAULT_WEIGHT_V2 * 1024) / 100)
+            # Type narrow: weight_val is now definitely int
+            assert isinstance(weight_val, int)
+            # Clamp weight to valid range
+            weight_clamped = max(
+                self.MIN_WEIGHT_V2, min(weight_val, self.MAX_WEIGHT_V2)
+            )
+            return int((weight_clamped * 1024) / 100)
+        shares_val = self.shares
+        if shares_val is None:
+            return self.DEFAULT_SHARES_V1
+        # Type narrow: shares_val is now definitely int
+        assert isinstance(shares_val, int)
+        # Clamp shares to valid range
+        shares_clamped = max(self.MIN_SHARES_V1, min(shares_val, self.MAX_SHARES_V1))
+        return shares_clamped
+
+    def set_shares_validated(self, shares: int) -> None:
+        """
+        Set CPU shares with bounds validation.
+
+        Args:
+            shares: CPU shares value (2-262144 for v1, auto-converts for v2)
+
+        Raises:
+            ValueError: If shares is out of valid range
+        """
+        if shares < self.MIN_SHARES_V1 or shares > self.MAX_SHARES_V1:
+            raise ValueError(
+                f"CPU shares must be between {self.MIN_SHARES_V1} and "
+                f"{self.MAX_SHARES_V1}, got {shares}"
+            )
+
+        if self.version == 1:
+            self.shares = shares
+        else:
+            # Convert shares to weight for v2
+            weight = int((shares * 100) / 1024)
+            weight = max(self.MIN_WEIGHT_V2, min(weight, self.MAX_WEIGHT_V2))
+            self.weight = weight
 
 
 class CpuAcctController(Controller):
+    """
+    CPU accounting controller (v1 only, integrated into CPU in v2).
 
+    In v2, accounting stats are in cpu.stat.
     """
-    cpuacct.stat
-    cpuacct.usage
-    cpuacct.usage_percpu
-    """
+
     acct_stat = DictFile("cpuacct.stat", readonly=True)
     usage = IntegerFile("cpuacct.usage")
     usage_percpu = IntegerListFile("cpuacct.usage_percpu", readonly=True)
 
 
 class CpuSetController(Controller):
-
     """
-    CpuSet cGroup controller. Provides access to
+    CPUSet controller for CPU and memory node assignment.
 
-    cpuset.cpu_exclusive
-    cpuset.cpus
-    cpuset.mem_exclusive
-    cpuset.mem_hardwall
-    cpuset.memory_migrate
-    cpuset.memory_pressure
-    cpuset.memory_pressure_enabled
-    cpuset.memory_spread_page
-    cpuset.memory_spread_slab
-    cpuset.mems
-    cpuset.sched_load_balance
-    cpuset.sched_relax_domain_level
+    In v2, cpuset is part of the core controllers.
+
+    Value Constraints (for validation):
+    - CPU IDs: Must be non-negative integers
+    - Memory node IDs: Must be non-negative integers
+    - Values should correspond to actual system CPUs/nodes
     """
 
     cpus = CommaDashSetFile("cpuset.cpus")
@@ -180,31 +320,70 @@ class CpuSetController(Controller):
 
     sched_relax_domain_level = IntegerFile("cpuset.sched_relax_domain_level")
 
+    def validate_cpu_set(self, cpu_set: set[int]) -> None:
+        """
+        Validate CPU set contains valid CPU IDs.
+
+        Args:
+            cpu_set: Set of CPU IDs
+
+        Raises:
+            ValueError: If CPU IDs are negative
+        """
+        if any(cpu < 0 for cpu in cpu_set):
+            raise ValueError(f"CPU IDs must be non-negative, got {cpu_set}")
+
+        # Check against system CPU count (informational warning only)
+        try:
+            import os
+
+            cpu_count = os.cpu_count()
+            if cpu_count and any(cpu >= cpu_count for cpu in cpu_set):
+                import warnings
+
+                warnings.warn(
+                    f"CPU set {cpu_set} contains IDs >= system CPU count ({cpu_count}). "
+                    "This may be valid for hotplug scenarios.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+        except Exception:
+            pass  # Can't validate, proceed anyway
+
+    def validate_mem_set(self, mem_set: set[int]) -> None:
+        """
+        Validate memory node set.
+
+        Args:
+            mem_set: Set of NUMA memory node IDs
+
+        Raises:
+            ValueError: If memory node IDs are negative
+        """
+        if any(node < 0 for node in mem_set):
+            raise ValueError(f"Memory node IDs must be non-negative, got {mem_set}")
+
 
 class MemoryController(Controller):
-
     """
-    Memory cGroup controller. Provides access to
+    Memory controller supporting both cgroups v1 and v2.
 
-    memory.failcnt
-    memory.force_empty
-    memory.limit_in_bytes
-    memory.max_usage_in_bytes
-    memory.memsw.failcnt
-    memory.memsw.limit_in_bytes
-    memory.memsw.max_usage_in_bytes
-    memory.memsw.usage_in_bytes
-    memory.move_charge_at_immigrate
-    memory.numa_stat
-    memory.oom_control
-    memory.pressure_level
-    memory.soft_limit_in_bytes
-    memory.stat
-    memory.swappiness
-    memory.usage_in_bytes
-    memory.use_hierarchy
+    v1 uses memory.limit_in_bytes, memory.usage_in_bytes, etc.
+    v2 uses memory.max, memory.current, memory.high, memory.low, memory.min
+
+    Value Constraints (for validation):
+    - Memory limits: >= 4096 bytes (4KB minimum page size)
+    - Swappiness: 0-100 (percentage)
+    - Memory values should be page-aligned (4096 byte multiples)
     """
 
+    # Validation constants
+    MIN_MEMORY_BYTES: int = 4096  # 4KB minimum (typical page size)
+    PAGE_SIZE: int = 4096
+    MIN_SWAPPINESS: int = 0
+    MAX_SWAPPINESS: int = 100
+
+    # v1 interface files
     failcnt = IntegerFile("memory.failcnt")
     memsw_failcnt = IntegerFile("memory.memsw.failcnt")
 
@@ -226,54 +405,216 @@ class MemoryController(Controller):
 
     move_charge_at_immigrate = BitFieldFile("memory.move_charge_at_immigrate")
 
-    # Requires special file interface
-    # numa_stat =
+    # v2 interface files
+    max_v2 = IntegerFile("memory.max")  # v2 only
+    current_v2 = IntegerFile("memory.current")  # v2 only (readonly)
+    high_v2 = IntegerFile("memory.high")  # v2 only
+    low_v2 = IntegerFile("memory.low")  # v2 only
+    min_v2 = IntegerFile("memory.min")  # v2 only
+    pressure_v2 = DictFile("memory.pressure", readonly=True)  # v2 only
 
-    # Requires eventfd handling - https://www.kernel.org/doc/Documentation/cgroups/memory.txt
-    # pressure_level =
+    @property
+    def effective_limit(self) -> int | None:
+        """
+        Get memory limit, works for both v1 and v2.
+
+        Returns None if unlimited (v2 returns "max" as unlimited).
+        """
+        if self.version == 2:
+            val = self.max_v2
+            if val is None or isinstance(val, int):
+                return val
+            return None  # Should not happen with proper IntegerFile
+        val = self.limit_in_bytes
+        if val is None or isinstance(val, int):
+            return val
+        return None  # Should not happen with proper IntegerFile
+
+    @property
+    def effective_usage(self) -> int:
+        """
+        Get current memory usage, works for both v1 and v2.
+
+        Returns:
+            Current memory usage in bytes
+        """
+        if self.version == 2:
+            val = self.current_v2
+            if val is None:
+                return 0
+            return int(val) if isinstance(val, int) else 0
+        val = self.usage_in_bytes
+        if val is None:
+            return 0
+        return int(val) if isinstance(val, int) else 0
+
+    def set_limit_validated(self, limit_bytes: int) -> None:
+        """
+        Set memory limit with validation and page alignment.
+
+        Args:
+            limit_bytes: Memory limit in bytes
+
+        Raises:
+            ValueError: If limit is below minimum or not page-aligned
+        """
+        if limit_bytes < self.MIN_MEMORY_BYTES:
+            raise ValueError(
+                f"Memory limit must be at least {self.MIN_MEMORY_BYTES} bytes, got {limit_bytes}"
+            )
+
+        # Warn if not page-aligned (but allow it)
+        if limit_bytes % self.PAGE_SIZE != 0:
+            import warnings
+
+            warnings.warn(
+                f"Memory limit {limit_bytes} is not page-aligned. "
+                f"Consider using multiples of {self.PAGE_SIZE} bytes.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        if self.version == 1:
+            self.limit_in_bytes = limit_bytes
+        else:
+            self.max_v2 = limit_bytes
+
+    def validate_swappiness(self, value: int) -> None:
+        """
+        Validate swappiness value.
+
+        Args:
+            value: Swappiness (0-100)
+
+        Raises:
+            ValueError: If swappiness is out of range
+        """
+        if not (self.MIN_SWAPPINESS <= value <= self.MAX_SWAPPINESS):
+            raise ValueError(
+                f"Swappiness must be between {self.MIN_SWAPPINESS} and "
+                f"{self.MAX_SWAPPINESS}, got {value}"
+            )
 
 
 class DevicesController(Controller):
     """
-    devices.allow
-    devices.deny
-    devices.list
+    Devices controller (v1 only - v2 uses eBPF programs).
+
+    Note: In cgroups v2, device access control is managed through eBPF
+    programs instead of simple allow/deny rules.
     """
 
-    allow = TypedFile("devices.allow", DeviceAccess, writeonly=True)
-    deny = TypedFile("devices.deny", DeviceAccess, writeonly=True)
-    list = TypedFile("devices.list", DeviceAccess, readonly=True, many=True)
+    allow: TypedFile[DeviceAccess] = TypedFile(
+        "devices.allow", DeviceAccess, writeonly=True
+    )
+    deny: TypedFile[DeviceAccess] = TypedFile(
+        "devices.deny", DeviceAccess, writeonly=True
+    )
+    list: TypedFile[list[DeviceAccess]] = TypedFile(
+        "devices.list", DeviceAccess, readonly=True, many=True
+    )
+
+    def __init__(self, node: NodeProtocol) -> None:
+        super().__init__(node)
+        if self.version == 2:
+            import warnings
+
+            warnings.warn(
+                "DevicesController is cgroups v1 only. "
+                "cgroups v2 uses eBPF programs for device access control.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+
+
+class PidsController(Controller):
+    """
+    PIDs controller for limiting process/thread count.
+
+    Prevents fork bombs and enforces process quotas.
+    Supported in both cgroups v1 (since Linux 4.3) and v2 (since Linux 4.5).
+
+    Value Constraints:
+    - max: >= 1 or "max" for unlimited
+    - Default kernel limit depends on system configuration
+    """
+
+    # Both v1 and v2 use same interface
+    max_pids = IntegerFile("pids.max")
+    current = IntegerFile("pids.current", readonly=True)
+
+    # v2 also has events file for limit hits
+    events = DictFile("pids.events", readonly=True)  # v2 only
+
+    def set_max_validated(self, max_pids: int) -> None:
+        """
+        Set maximum PIDs with validation.
+
+        Args:
+            max_pids: Maximum processes/threads (>= 1)
+
+        Raises:
+            ValueError: If max_pids < 1
+        """
+        if max_pids < 1:
+            raise ValueError(f"max_pids must be >= 1, got {max_pids}")
+
+        self.max_pids = max_pids
+
+
+class FreezerController(Controller):
+    """
+    Freezer controller for suspending/resuming processes.
+
+    Allows suspending all processes in a cgroup (SIGSTOP-like)
+    and resuming them (SIGCONT-like).
+
+    Useful for:
+    - Checkpointing and live migration
+    - Batch job scheduling
+    - Debugging (pause execution)
+
+    States:
+    - v1: THAWED, FREEZING, FROZEN
+    - v2: 0 (thawed) or 1 (frozen)
+    """
+
+    # v1 interface
+    state = BaseFileInterface("freezer.state")  # THAWED, FREEZING, FROZEN
+    self_freezing = IntegerFile("freezer.self_freezing", readonly=True)  # v1
+    parent_freezing = IntegerFile("freezer.parent_freezing", readonly=True)  # v1
+
+    # v2 interface
+    freeze = IntegerFile("cgroup.freeze")  # 0 = thawed, 1 = frozen
+
+    def freeze_processes(self) -> None:
+        """Freeze (suspend) all processes in cgroup."""
+        if self.version == 1:
+            self.state = "FROZEN"
+        else:
+            self.freeze = 1
+
+    def thaw_processes(self) -> None:
+        """Thaw (resume) all processes in cgroup."""
+        if self.version == 1:
+            self.state = "THAWED"
+        else:
+            self.freeze = 0
+
+    def is_frozen(self) -> bool:
+        """Check if cgroup is currently frozen."""
+        if self.version == 1:
+            state = self.state
+            return state == "FROZEN" if isinstance(state, str) else False
+        else:
+            return self.freeze == 1
 
 
 class BlkIOController(Controller):
     """
-    blkio.io_merged
-    blkio.io_merged_recursive
-    blkio.io_queued
-    blkio.io_queued_recursive
-    blkio.io_service_bytes
-    blkio.io_service_bytes_recursive
-    blkio.io_serviced
-    blkio.io_serviced_recursive
-    blkio.io_service_time
-    blkio.io_service_time_recursive
-    blkio.io_wait_time
-    blkio.io_wait_time_recursive
-    blkio.leaf_weight
-    blkio.leaf_weight_device
-    blkio.reset_stats
-    blkio.sectors
-    blkio.sectors_recursive
-    blkio.throttle.io_service_bytes
-    blkio.throttle.io_serviced
-    blkio.throttle.read_bps_device
-    blkio.throttle.read_iops_device
-    blkio.throttle.write_bps_device
-    blkio.throttle.write_iops_device
-    blkio.time
-    blkio.time_recursive
-    blkio.weight
-    blkio.weight_device
+    Block I/O controller.
+
+    In v2, renamed to "io" controller with different interface files.
     """
 
     io_merged = SplitValueFile("blkio.io_merged", 1, int)
@@ -281,44 +622,42 @@ class BlkIOController(Controller):
     io_queued = SplitValueFile("blkio.io_queued", 1, int)
     io_queued_recursive = SplitValueFile("blkio.io_queued_recursive", 1, int)
     io_service_bytes = SplitValueFile("blkio.io_service_bytes", 1, int)
-    io_service_bytes_recursive = SplitValueFile("blkio.io_service_bytes_recursive", 1, int)
+    io_service_bytes_recursive = SplitValueFile(
+        "blkio.io_service_bytes_recursive", 1, int
+    )
     io_serviced = SplitValueFile("blkio.io_serviced", 1, int)
     io_serviced_recursive = SplitValueFile("blkio.io_serviced_recursive", 1, int)
     io_service_time = SplitValueFile("blkio.io_service_time", 1, int)
-    io_service_time_recursive = SplitValueFile("blkio.io_service_time_recursive", 1, int)
+    io_service_time_recursive = SplitValueFile(
+        "blkio.io_service_time_recursive", 1, int
+    )
     io_wait_time = SplitValueFile("blkio.io_wait_time", 1, int)
     io_wait_time_recursive = SplitValueFile("blkio.io_wait_time_recursive", 1, int)
     leaf_weight = IntegerFile("blkio.leaf_weight")
-    # TODO: Uncomment the following properties after researching how to interact with files
-    # leaf_weight_device =
     reset_stats = IntegerFile("blkio.reset_stats")
-    # sectors =
-    # sectors_recursive =
-    # throttle_io_service_bytes =
-    # throttle_io_serviced =
-    throttle_read_bps_device = TypedFile("blkio.throttle.read_bps_device", contenttype=DeviceThrottle, many=True)
-    throttle_read_iops_device = TypedFile("blkio.throttle.read_iops_device", contenttype=DeviceThrottle, many=True)
-    throttle_write_bps_device = TypedFile("blkio.throttle.write_bps_device ", contenttype=DeviceThrottle, many=True)
-    throttle_write_iops_device = TypedFile("blkio.throttle.write_iops_device ", contenttype=DeviceThrottle, many=True)
-    # time =
-    # time_recursive =
+    throttle_read_bps_device: TypedFile[list[DeviceThrottle]] = TypedFile(
+        "blkio.throttle.read_bps_device", contenttype=DeviceThrottle, many=True
+    )
+    throttle_read_iops_device: TypedFile[list[DeviceThrottle]] = TypedFile(
+        "blkio.throttle.read_iops_device", contenttype=DeviceThrottle, many=True
+    )
+    throttle_write_bps_device: TypedFile[list[DeviceThrottle]] = TypedFile(
+        "blkio.throttle.write_bps_device", contenttype=DeviceThrottle, many=True
+    )
+    throttle_write_iops_device: TypedFile[list[DeviceThrottle]] = TypedFile(
+        "blkio.throttle.write_iops_device", contenttype=DeviceThrottle, many=True
+    )
     weight = IntegerFile("blkio.weight")
-    # weight_device =
 
 
 class NetClsController(Controller):
+    """Network classifier controller."""
 
-    """
-    net_cls.classid
-    """
     class_id = IntegerFile("net_cls.classid")
 
 
 class NetPrioController(Controller):
+    """Network priority controller."""
 
-    """
-    net_prio.prioidx
-    net_prio.ifpriomap
-    """
     prioidx = IntegerFile("net_prio.prioidx", readonly=True)
     ifpriomap = DictFile("net_prio.ifpriomap")
